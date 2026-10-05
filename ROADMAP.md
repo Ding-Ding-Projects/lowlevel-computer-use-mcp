@@ -2,6 +2,12 @@
 
 ## Delivered in the current task
 
+- [x] Actual window-station binding for native and Python desktop launches.
+- [x] Bounded JSON-lines desktop ownership with native job cleanup on EOF, timeout,
+  explicit close, and invalid input; retained-handle exit status and descendant proof.
+- [ ] Restricted AppContainer application operations and browser runtime evidence
+  through the corrected route remain separate downstream verification tasks.
+
 - [x] Multi-desktop creation/listing with project/agent naming.
 - [x] Native C++ desktop ownership, quiet launch readiness, and resilient stdio supervision with a direct CLI fallback.
 - [x] Hidden Windows child-process policy and background targeted hotkeys.

@@ -8,7 +8,24 @@
 namespace {
 
 std::mutex g_desktop_mutex;
-std::map<std::wstring, HDESK> g_desktops;
+struct DesktopOwner {
+    HDESK handle;
+    std::wstring station;
+    HANDLE job = nullptr;
+    std::map<DWORD, HANDLE> processes;
+};
+std::map<std::wstring, DesktopOwner> g_desktops;
+
+std::wstring current_station(DWORD* error) {
+    wchar_t name[256]{};
+    DWORD needed = 0;
+    const HWINSTA station = GetProcessWindowStation();
+    if (station == nullptr || !GetUserObjectInformationW(station, UOI_NAME, name, sizeof(name), &needed)) {
+        *error = GetLastError();
+        return {};
+    }
+    return name;
+}
 
 void write_message(wchar_t* output, unsigned long output_length, const std::wstring& message) {
     if (output == nullptr || output_length == 0) {
@@ -62,17 +79,25 @@ bool valid_desktop_name(const wchar_t* name) {
 }
 
 HDESK get_or_open_desktop(const std::wstring& name, bool create, bool* already_exists, DWORD* error) {
+    const std::wstring station = current_station(error);
+    if (station.empty()) {
+        return nullptr;
+    }
     const auto found = g_desktops.find(name);
     if (found != g_desktops.end()) {
+        if (found->second.station != station) {
+            *error = ERROR_INVALID_HANDLE;
+            return nullptr;
+        }
         if (already_exists != nullptr) {
             *already_exists = true;
         }
-        return found->second;
+        return found->second.handle;
     }
 
     HDESK desktop = OpenDesktopW(name.c_str(), 0, FALSE, GENERIC_ALL);
     if (desktop != nullptr) {
-        g_desktops.emplace(name, desktop);
+        g_desktops.emplace(name, DesktopOwner{desktop, station, nullptr, {}});
         if (already_exists != nullptr) {
             *already_exists = true;
         }
@@ -93,7 +118,7 @@ HDESK get_or_open_desktop(const std::wstring& name, bool create, bool* already_e
         }
         return nullptr;
     }
-    g_desktops.emplace(name, desktop);
+    g_desktops.emplace(name, DesktopOwner{desktop, station, nullptr, {}});
     if (already_exists != nullptr) {
         *already_exists = false;
     }
@@ -103,7 +128,7 @@ HDESK get_or_open_desktop(const std::wstring& name, bool create, bool* already_e
 }  // namespace
 
 extern "C" __declspec(dllexport) unsigned long __cdecl ll_native_abi_version() {
-    return 1;
+    return 2;
 }
 
 extern "C" __declspec(dllexport) int __cdecl ll_desktop_create(
@@ -134,6 +159,7 @@ extern "C" __declspec(dllexport) int __cdecl ll_desktop_launch(
     const wchar_t* name,
     const wchar_t* command_line,
     unsigned long input_idle_timeout_ms,
+    int managed,
     unsigned long* process_id,
     unsigned long* thread_id,
     unsigned long* input_idle_result,
@@ -145,8 +171,8 @@ extern "C" __declspec(dllexport) int __cdecl ll_desktop_launch(
         return ERROR_INVALID_PARAMETER;
     }
 
+    std::unique_lock<std::mutex> lock(g_desktop_mutex);
     {
-        std::lock_guard<std::mutex> lock(g_desktop_mutex);
         DWORD open_error = ERROR_SUCCESS;
         if (get_or_open_desktop(name, true, nullptr, &open_error) == nullptr) {
             write_message(error_message, error_message_length, format_error(L"CreateDesktopW/OpenDesktopW", open_error));
@@ -154,9 +180,26 @@ extern "C" __declspec(dllexport) int __cdecl ll_desktop_launch(
         }
     }
 
+    auto& owner = g_desktops.at(name);
+    if (managed && owner.processes.size() >= 256) {
+        write_message(error_message, error_message_length, L"Managed session process limit reached.");
+        return ERROR_NOT_ENOUGH_QUOTA;
+    }
+    if (managed && owner.job == nullptr) {
+        owner.job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (owner.job == nullptr || !SetInformationJobObject(owner.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            const DWORD error = GetLastError();
+            if (owner.job != nullptr) { CloseHandle(owner.job); owner.job = nullptr; }
+            write_message(error_message, error_message_length, format_error(L"Create/set managed job", error));
+            return static_cast<int>(error);
+        }
+    }
+
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
-    const std::wstring desktop_path = L"WinSta0\\" + std::wstring(name);
+    const std::wstring desktop_path = owner.station + L"\\" + std::wstring(name);
     startup.lpDesktop = const_cast<wchar_t*>(desktop_path.c_str());
     startup.dwFlags = STARTF_USESHOWWINDOW;
     startup.wShowWindow = SW_SHOWNORMAL;
@@ -169,13 +212,23 @@ extern "C" __declspec(dllexport) int __cdecl ll_desktop_launch(
             nullptr,
             nullptr,
             FALSE,
-            CREATE_NO_WINDOW,
+            CREATE_NO_WINDOW | (managed ? CREATE_SUSPENDED : 0),
             nullptr,
             nullptr,
             &startup,
             &process)) {
         const DWORD error = GetLastError();
         write_message(error_message, error_message_length, format_error(L"CreateProcessW", error));
+        return static_cast<int>(error);
+    }
+
+    if (managed && (!AssignProcessToJobObject(owner.job, process.hProcess) || ResumeThread(process.hThread) == static_cast<DWORD>(-1))) {
+        const DWORD error = GetLastError();
+        TerminateProcess(process.hProcess, error);
+        WaitForSingleObject(process.hProcess, 5000);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        write_message(error_message, error_message_length, format_error(L"Assign/resume managed child", error));
         return static_cast<int>(error);
     }
 
@@ -199,7 +252,34 @@ extern "C" __declspec(dllexport) int __cdecl ll_desktop_launch(
     }
 
     CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
+    if (managed) {
+        owner.processes.emplace(process.dwProcessId, process.hProcess);
+    } else {
+        CloseHandle(process.hProcess);
+    }
+    return ERROR_SUCCESS;
+}
+
+extern "C" __declspec(dllexport) int __cdecl ll_desktop_process_status(
+    const wchar_t* name, unsigned long pid, unsigned long* exit_code, int* exited,
+    wchar_t* error_message, unsigned long error_message_length) {
+    if (!valid_desktop_name(name) || exit_code == nullptr || exited == nullptr) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(g_desktop_mutex);
+    const auto desktop = g_desktops.find(name);
+    if (desktop == g_desktops.end() || desktop->second.processes.count(pid) == 0) {
+        write_message(error_message, error_message_length, L"Process is not owned by this desktop session.");
+        return ERROR_NOT_FOUND;
+    }
+    const HANDLE process = desktop->second.processes.at(pid);
+    const DWORD waited = WaitForSingleObject(process, 0);
+    if (waited == WAIT_FAILED || !GetExitCodeProcess(process, exit_code)) {
+        const DWORD error = GetLastError();
+        write_message(error_message, error_message_length, format_error(L"Query owned process", error));
+        return static_cast<int>(error);
+    }
+    *exited = waited == WAIT_OBJECT_0 ? 1 : 0;
     return ERROR_SUCCESS;
 }
 
@@ -219,7 +299,35 @@ extern "C" __declspec(dllexport) int __cdecl ll_desktop_close(
         *closed = 0;
         return ERROR_SUCCESS;
     }
-    if (!CloseDesktop(found->second)) {
+    if (found->second.job != nullptr) {
+        if (!TerminateJobObject(found->second.job, ERROR_CANCELLED)) {
+            const DWORD error = GetLastError();
+            write_message(error_message, error_message_length, format_error(L"Terminate managed job", error));
+            return static_cast<int>(error);
+        }
+        const ULONGLONG deadline = GetTickCount64() + 5000;
+        for (;;) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+            if (!QueryInformationJobObject(found->second.job, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr)) {
+                const DWORD error = GetLastError();
+                write_message(error_message, error_message_length, format_error(L"Query managed job", error));
+                return static_cast<int>(error);
+            }
+            if (accounting.ActiveProcesses == 0) { break; }
+            if (GetTickCount64() >= deadline) {
+                write_message(error_message, error_message_length, L"Managed child teardown timed out; desktop retained.");
+                return ERROR_TIMEOUT;
+            }
+            Sleep(10);
+        }
+        CloseHandle(found->second.job);
+        found->second.job = nullptr;
+    }
+    for (const auto& process : found->second.processes) {
+        CloseHandle(process.second);
+    }
+    found->second.processes.clear();
+    if (!CloseDesktop(found->second.handle)) {
         const DWORD error = GetLastError();
         write_message(error_message, error_message_length, format_error(L"CloseDesktop", error));
         return static_cast<int>(error);

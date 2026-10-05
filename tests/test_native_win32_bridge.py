@@ -26,7 +26,8 @@ class NativeBridgeContractTests(unittest.TestCase):
             Path(__file__).resolve().parents[1] / "native" / "win32_desktop_bridge.cpp"
         ).read_text(encoding="utf-8")
         self.assertIn("CREATE_NO_WINDOW", source)
-        self.assertIn('L"WinSta0\\\\" + std::wstring(name)', source)
+        self.assertIn('owner.station + L"\\\\" + std::wstring(name)', source)
+        self.assertIn("GetProcessWindowStation", source)
         self.assertIn("WaitForInputIdle", source)
 
     def test_supervisor_is_console_free_and_preserves_stdio_bytes(self):

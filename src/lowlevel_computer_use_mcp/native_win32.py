@@ -8,7 +8,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 ERROR_BUFFER_LENGTH = 2048
 WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 258
@@ -17,6 +17,24 @@ WAIT_FAILED = 0xFFFFFFFF
 
 class NativeWin32Error(RuntimeError):
     pass
+
+
+def window_station_name() -> str:
+    """Read the current station without changing process or thread attachment."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetProcessWindowStation.restype = wintypes.HANDLE
+    user32.GetUserObjectInformationW.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    name = ctypes.create_unicode_buffer(256)
+    needed = wintypes.DWORD()
+    station = user32.GetProcessWindowStation()
+    if not station or not user32.GetUserObjectInformationW(station, 2, name, ctypes.sizeof(name), ctypes.byref(needed)):
+        raise NativeWin32Error(f"Cannot identify current window station: {ctypes.get_last_error()}")
+    if not name.value:
+        raise NativeWin32Error("Current window station has no name")
+    return name.value
 
 
 class NativeWin32Bridge:
@@ -42,6 +60,7 @@ class NativeWin32Bridge:
             wintypes.LPCWSTR,
             wintypes.LPCWSTR,
             wintypes.DWORD,
+            ctypes.c_int,
             ctypes.POINTER(wintypes.DWORD),
             ctypes.POINTER(wintypes.DWORD),
             ctypes.POINTER(wintypes.DWORD),
@@ -56,6 +75,11 @@ class NativeWin32Bridge:
             wintypes.DWORD,
         ]
         library.ll_desktop_close.restype = ctypes.c_int
+        library.ll_desktop_process_status.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(ctypes.c_int), wintypes.LPWSTR, wintypes.DWORD,
+        ]
+        library.ll_desktop_process_status.restype = ctypes.c_int
 
     @staticmethod
     def _error_buffer() -> ctypes.Array[Any]:
@@ -78,13 +102,13 @@ class NativeWin32Bridge:
         return {
             "name": name,
             "handle": handle.value,
-            "full": f"WinSta0\\{name}",
+            "full": f"{window_station_name()}\\{name}",
             "already_exists": bool(already_exists.value),
             "backend": "native-cpp",
             "native_abi": ABI_VERSION,
         }
 
-    def launch_on_desktop(self, name: str, command_line: str, input_idle_timeout_ms: int = 10_000) -> dict[str, Any]:
+    def launch_on_desktop(self, name: str, command_line: str, input_idle_timeout_ms: int = 10_000, *, managed: bool = False) -> dict[str, Any]:
         process_id = wintypes.DWORD()
         thread_id = wintypes.DWORD()
         wait_result = wintypes.DWORD(WAIT_FAILED)
@@ -93,6 +117,7 @@ class NativeWin32Bridge:
             name,
             command_line,
             input_idle_timeout_ms,
+            int(managed),
             ctypes.byref(process_id),
             ctypes.byref(thread_id),
             ctypes.byref(wait_result),
@@ -107,6 +132,8 @@ class NativeWin32Bridge:
         }.get(wait_result.value, f"wait-result-{wait_result.value}")
         return {
             "desktop": name,
+            "full": f"{window_station_name()}\\{name}",
+            "managed": managed,
             "pid": process_id.value,
             "thread_id": thread_id.value,
             "command": command_line,
@@ -124,6 +151,14 @@ class NativeWin32Bridge:
         code = self.library.ll_desktop_close(name, ctypes.byref(closed), error, len(error))
         self._raise_on_error(code, error.value, "Native desktop close")
         return {"name": name, "closed": bool(closed.value), "backend": "native-cpp"}
+
+    def process_status(self, name: str, pid: int) -> dict[str, Any]:
+        code = wintypes.DWORD()
+        exited = ctypes.c_int()
+        error = self._error_buffer()
+        result = self.library.ll_desktop_process_status(name, pid, ctypes.byref(code), ctypes.byref(exited), error, len(error))
+        self._raise_on_error(result, error.value, "Owned process status")
+        return {"pid": pid, "exited": bool(exited.value), "exit_code": code.value if exited.value else None}
 
 
 def candidate_paths() -> list[Path]:

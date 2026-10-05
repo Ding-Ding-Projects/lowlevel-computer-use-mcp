@@ -348,6 +348,12 @@ approval_policy = "never"
 
 ## Cheap Version (primary local route)
 
+For a sequence that must retain its hidden desktop and child processes, use the
+bounded `lowlevel-computer-use-cheap session --timeout 300` JSON-lines owner.
+It binds launches to the actual window station and cleans its native-owned job
+on EOF, timeout or explicit close. See [managed hidden desktop sessions](docs/features/managed-headless-session.md)
+for the protocol, ownership receipts and verification limits.
+
 The **Cheap Version** is the primary local route. It runs the **exact same
 registered tool functions** in-process and prints the JSON result — no client,
 transport, HTTP listener, or persistent server connection involved. MCP stdio and

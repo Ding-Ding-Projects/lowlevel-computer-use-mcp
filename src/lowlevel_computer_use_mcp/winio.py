@@ -30,7 +30,7 @@ import threading
 from ctypes import wintypes
 from typing import Any, Callable, Optional
 
-from .native_win32 import NativeWin32Error, load_native_bridge
+from .native_win32 import NativeWin32Error, load_native_bridge, window_station_name
 
 # --------------------------------------------------------------------------- #
 # ctypes setup
@@ -589,6 +589,15 @@ kernel32.CreateProcessW.restype = wintypes.BOOL
 
 # name -> HDESK handle for desktops we created
 _DESKTOPS: dict[str, int] = {}
+_DESKTOP_STATIONS: dict[str, str] = {}
+
+
+def _desktop_station(name: str) -> str:
+    station = window_station_name()
+    if name in _DESKTOP_STATIONS and _DESKTOP_STATIONS[name] != station:
+        raise WinIOError("Window station changed while a desktop was owned")
+    _DESKTOP_STATIONS[name] = station
+    return station
 _NATIVE_BRIDGE, _NATIVE_BRIDGE_ERROR = load_native_bridge()
 
 
@@ -604,6 +613,7 @@ def native_backend_status() -> dict[str, Any]:
 
 def create_desktop(name: str) -> dict[str, Any]:
     """Create or reopen an off-screen desktop in the current window station."""
+    station = _desktop_station(name)
     if _NATIVE_BRIDGE is not None:
         try:
             result = _NATIVE_BRIDGE.create_desktop(name)
@@ -616,7 +626,7 @@ def create_desktop(name: str) -> dict[str, Any]:
         return {
             "name": name,
             "handle": existing,
-            "full": f"WinSta0\\{name}",
+            "full": f"{station}\\{name}",
             "already_exists": True,
         }
 
@@ -628,7 +638,7 @@ def create_desktop(name: str) -> dict[str, Any]:
         return {
             "name": name,
             "handle": int(reopened),
-            "full": f"WinSta0\\{name}",
+            "full": f"{station}\\{name}",
             "already_exists": True,
         }
 
@@ -638,7 +648,7 @@ def create_desktop(name: str) -> dict[str, Any]:
     return {
         "name": name,
         "handle": int(hdesk),
-        "full": f"WinSta0\\{name}",
+        "full": f"{station}\\{name}",
         "already_exists": False,
     }
 
@@ -658,27 +668,30 @@ def list_desktops() -> list[dict[str, Any]]:
         {
             "name": name,
             "handle": handle,
-            "full": f"WinSta0\\{name}",
+            "full": f"{_desktop_station(name)}\\{name}",
             "window_count": len(list_desktop_windows(name)),
         }
         for name, handle in list(_DESKTOPS.items())
     ]
 
 
-def launch_on_desktop(name: str, command_line: str) -> dict[str, Any]:
+def launch_on_desktop(name: str, command_line: str, *, managed: bool = False) -> dict[str, Any]:
     """Launch a process whose GUI appears on the off-screen desktop `name`."""
+    station = _desktop_station(name)
     if _NATIVE_BRIDGE is not None:
         if name not in _DESKTOPS:
             create_desktop(name)
         try:
-            return _NATIVE_BRIDGE.launch_on_desktop(name, command_line)
+            return _NATIVE_BRIDGE.launch_on_desktop(name, command_line, managed=managed)
         except NativeWin32Error as exc:
             raise WinIOError(str(exc)) from exc
+    if managed:
+        raise WinIOError("Managed launch requires the native job-object backend")
     if name not in _DESKTOPS:
         create_desktop(name)
     si = STARTUPINFO()
     si.cb = ctypes.sizeof(STARTUPINFO)
-    si.lpDesktop = f"WinSta0\\{name}"
+    si.lpDesktop = f"{station}\\{name}"
     si.dwFlags = STARTF_USESHOWWINDOW
     si.wShowWindow = SW_SHOWNORMAL
     pi = PROCESS_INFORMATION()
@@ -692,6 +705,7 @@ def launch_on_desktop(name: str, command_line: str) -> dict[str, Any]:
     kernel32.CloseHandle(pi.hProcess)
     return {
         "desktop": name,
+        "full": f"{station}\\{name}",
         "pid": int(pi.dwProcessId),
         "command": command_line,
         "terminal_window": False,
@@ -699,8 +713,16 @@ def launch_on_desktop(name: str, command_line: str) -> dict[str, Any]:
     }
 
 
+def owned_process_status(name: str, pid: int) -> dict[str, Any]:
+    if _NATIVE_BRIDGE is None:
+        raise WinIOError("Owned process status requires the native backend")
+    _desktop_station(name)
+    return _NATIVE_BRIDGE.process_status(name, pid)
+
+
 def list_desktop_windows(name: str) -> list[dict[str, Any]]:
     """Enumerate top-level windows that live on the off-screen desktop `name`."""
+    _desktop_station(name)
     hdesk = _DESKTOPS.get(name)
     if hdesk is None:
         hdesk = user32.OpenDesktopW(name, 0, False, GENERIC_ALL)
@@ -739,19 +761,22 @@ def list_desktop_windows(name: str) -> list[dict[str, Any]]:
 def close_desktop(name: str) -> dict[str, Any]:
     """Close our handle to the off-screen desktop (it is freed once no process uses it)."""
     if _NATIVE_BRIDGE is not None:
-        _DESKTOPS.pop(name, None)
         try:
             result = _NATIVE_BRIDGE.close_desktop(name)
         except NativeWin32Error as exc:
             raise WinIOError(str(exc)) from exc
+        _DESKTOPS.pop(name, None)
+        _DESKTOP_STATIONS.pop(name, None)
         cached = _XDESK_CACHE.pop(name, None)
         if cached:
             user32.CloseDesktop(cached)
         return result
-    hdesk = _DESKTOPS.pop(name, None)
+    hdesk = _DESKTOPS.get(name)
     if hdesk is None:
         return {"name": name, "closed": False, "note": "not tracked"}
-    user32.CloseDesktop(hdesk)
+    _check(user32.CloseDesktop(hdesk), "CloseDesktop")
+    _DESKTOPS.pop(name, None)
+    _DESKTOP_STATIONS.pop(name, None)
     cached = _XDESK_CACHE.pop(name, None)
     if cached:
         user32.CloseDesktop(cached)

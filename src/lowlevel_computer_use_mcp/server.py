@@ -28,11 +28,13 @@ import json
 import math
 import os
 import platform
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -3308,6 +3310,7 @@ def _cheap_usage() -> str:
         "",
         "Usage:",
         "  lowlevel-computer-use-cheap <tool> [--key value ...] [--json '{...}']",
+        "  lowlevel-computer-use-cheap session [--timeout 300]  # bounded JSON-lines input",
         "  lowlevel-computer-use-mcp cheap <tool> [--key value ...]",
         "",
         "Values are parsed as JSON when possible (so --keys '[\"ctrl\",\"c\"]' and",
@@ -3348,6 +3351,8 @@ def _cheap_parse_args(rest: list[str]) -> dict[str, Any]:
 
 
 def _cheap_main(argv: list[str]) -> int:
+    if argv and argv[0] == "session":
+        return _cheap_session(argv[1:])
     if not argv or argv[0] in ("-h", "--help", "--list", "list", "help"):
         print(_cheap_usage())
         return 0
@@ -3373,6 +3378,122 @@ def _cheap_main(argv: list[str]) -> int:
         return 1
     print(result)
     return 0
+
+
+def _cheap_session(argv: list[str]) -> int:
+    """One private desktop, bounded stdin protocol, native-owned child lifetime."""
+    parser = argparse.ArgumentParser(prog="lowlevel-computer-use-cheap session")
+    parser.add_argument("--timeout", type=int, default=300)
+    args = parser.parse_args(argv)
+    if not 1 <= args.timeout <= 3600:
+        print(json.dumps({"ok": False, "error": "Session timeout must be between 1 and 3600 seconds"}), flush=True)
+        return 1
+    if winio is None or not winio.native_backend_status()["available"]:
+        print(json.dumps({"ok": False, "error": "Managed sessions require the native Windows job-object backend"}), flush=True)
+        return 1
+    name = "LowLevelSession_" + uuid.uuid4().hex
+    messages: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
+    stopped = threading.Event()
+
+    def read_input() -> None:
+        # Raw reads avoid holding the buffered stdin lock during interpreter exit.
+        pending = b""
+        try:
+            while not stopped.is_set():
+                block = os.read(sys.stdin.fileno(), 4096)
+                if not block:
+                    if pending:
+                        messages.put(pending, timeout=1)
+                    messages.put(None, timeout=1)
+                    return
+                pending += block
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    if len(line) > 65536:
+                        raise ValueError("Request exceeds 65536 bytes")
+                    messages.put(line, timeout=1)
+                if len(pending) > 65536:
+                    raise ValueError("Request exceeds 65536 bytes")
+        except (OSError, ValueError, queue.Full):
+            stopped.set()
+
+    created = False
+    reason = "error"
+    code = 1
+    try:
+        desktop = winio.create_desktop(name)
+        if desktop["already_exists"]:
+            winio.close_desktop(name)
+            raise RuntimeError("Generated session desktop already exists")
+        created = True
+        print(json.dumps({"ok": True, "event": "ready", "desktop": desktop, "owner_pid": os.getpid(), "timeout": args.timeout}), flush=True)
+        deadline = time.monotonic() + args.timeout
+        threading.Thread(target=read_input, daemon=True).start()
+        requests = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                reason, code = "timeout", 0
+                break
+            if stopped.is_set():
+                raise RuntimeError("Session input failed or exceeded its bound")
+            try:
+                raw = messages.get(timeout=min(remaining, 0.1))
+            except queue.Empty:
+                continue
+            if raw is None:
+                reason, code = "eof", 0
+                break
+            requests += 1
+            if requests > 10000:
+                raise RuntimeError("Session request limit exceeded")
+            request = json.loads(raw)
+            if not isinstance(request, dict) or set(request) - {"tool", "arguments", "id"}:
+                raise ValueError("Expected tool, arguments and optional id")
+            tool = request.get("tool")
+            arguments = request.get("arguments", {})
+            if not isinstance(arguments, dict):
+                raise ValueError("arguments must be an object")
+            if tool == "close":
+                if arguments:
+                    raise ValueError("close takes no arguments")
+                reason, code = "closed", 0
+                break
+            if arguments.get("name", name) != name:
+                raise ValueError("Session can target only its owned desktop")
+            if tool == "launch_on_headless_desktop":
+                params = LaunchHeadlessInput(**{**arguments, "name": name})
+                result = {"ok": True, **winio.launch_on_desktop(name, params.command, managed=True)}
+                if psutil is not None:
+                    try:
+                        child = psutil.Process(result["pid"])
+                        result["process"] = {"pid": child.pid, "creation_time": child.create_time(), "executable": child.exe()}
+                    except psutil.NoSuchProcess:
+                        result["process"] = None
+            elif tool == "list_headless_windows":
+                HeadlessDesktopInput(**{**arguments, "name": name})
+                result = {"ok": True, "windows": winio.list_desktop_windows(name)}
+            elif tool == "headless_process_status":
+                if set(arguments) != {"pid"} or type(arguments["pid"]) is not int or not 0 < arguments["pid"] <= 0xFFFFFFFF:
+                    raise ValueError("headless_process_status requires one positive pid")
+                result = {"ok": True, **winio.owned_process_status(name, arguments["pid"])}
+            else:
+                raise ValueError("Session supports launch_on_headless_desktop, list_headless_windows, headless_process_status and close")
+            print(json.dumps({"id": request.get("id"), **result}), flush=True)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"Managed session: {exc}"}), flush=True)
+    finally:
+        stopped.set()
+        if created:
+            try:
+                cleanup = winio.close_desktop(name)
+                print(json.dumps({"ok": cleanup["closed"], "event": "cleanup", "reason": reason, "desktop": name, "children_gone": cleanup["closed"], **cleanup}), flush=True)
+                if not cleanup["closed"]:
+                    code = 1
+            except Exception as exc:
+                print(json.dumps({"ok": False, "error": f"Managed session cleanup: {exc}"}), flush=True)
+                code = 1
+    return code
 
 
 def cheap_entry() -> None:

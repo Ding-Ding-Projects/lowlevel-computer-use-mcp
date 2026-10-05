@@ -1,5 +1,28 @@
 # Handoff
 
+## Hidden station and lifecycle repair, 2026-10-05
+
+Native ABI 2 binds each desktop to its real current window station instead of
+hardcoding WinSta0. Python fallback reporting and launch use the same rule.
+The cheap CLI now supports a bounded JSON-lines session that owns one generated
+desktop, creates suspended children, assigns their native job before resume,
+retains process handles for exit-code queries and terminates descendants before
+desktop closure. No station switch, existing ACL change or visible fallback was
+added. This does not prove restricted AppContainer initialization or browser UI.
+
+Local evidence: MSVC 19.51 native build passed; all six real-process lifecycle
+tests passed; eight native bridge tests passed and one non-Windows case skipped.
+Six existing CLI tests and eight existing headless multi-agent tests also passed.
+The lifecycle tests cover station/desktop startup acknowledgment, executable
+hash and process lineage, natural exit code 0, EOF, timeout, explicit closure,
+foreign-desktop rejection and a descendant surviving its parent before cleanup.
+The former tests checked a launch PID but did not prove child code executed.
+See `docs/features/managed-headless-session.md` for the protocol and bounds.
+
+This task is prepared on its isolated branch for parent review and integration.
+No new release, default-branch push, browser capture or AppContainer success is
+claimed by this handoff. The installed primary environment remains unchanged.
+
 ## Native Windows runtime and resilient transport
 
 The Windows package now contains a C++ DLL that owns named desktop handles for
