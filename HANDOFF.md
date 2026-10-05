@@ -2,6 +2,16 @@
 
 ## Hidden station and lifecycle repair, 2026-10-05
 
+Follow-up: independent verification found that a stopped stdout reader could
+block the session deadline. The regression was reproduced on the initial runtime
+with a valid 60061-byte request and live owner/child after 9.016 seconds despite a
+3-second deadline. Session output now uses bounded messages, a nonblocking queue
+and raw daemon writes; job teardown does not depend on delivery. The same regression
+passes, including owner, child, parent and desktop absence. Final receipts may be
+undeliverable to a stopped reader; output draining is capped at 250 ms after cleanup.
+All seven lifecycle tests pass after this repair; the stalled-reader case completed
+with owner exit 0 and absence proof at 3.391 seconds. The native DLL is unchanged.
+
 Native ABI 2 binds each desktop to its real current window station instead of
 hardcoding WinSta0. Python fallback reporting and launch use the same rule.
 The cheap CLI now supports a bounded JSON-lines session that owns one generated

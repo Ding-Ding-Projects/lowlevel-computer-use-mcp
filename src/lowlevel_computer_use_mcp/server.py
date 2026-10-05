@@ -3394,6 +3394,49 @@ def _cheap_session(argv: list[str]) -> int:
     name = "LowLevelSession_" + uuid.uuid4().hex
     messages: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
     stopped = threading.Event()
+    output: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
+    output_failed = threading.Event()
+
+    def write_output() -> None:
+        # Never take Python's buffered stdout lock: a stopped reader must not
+        # pin either the lifecycle thread or interpreter shutdown.
+        try:
+            while True:
+                data = output.get()
+                try:
+                    if data is None:
+                        return
+                    view = memoryview(data)
+                    while view:
+                        written = os.write(sys.stdout.fileno(), view)
+                        if written <= 0:
+                            raise OSError("Session output made no progress")
+                        view = view[written:]
+                finally:
+                    output.task_done()
+        except (OSError, ValueError):
+            output_failed.set()
+
+    def emit(event: dict[str, Any]) -> None:
+        data = (json.dumps(event) + "\n").encode("utf-8")
+        if len(data) > 65536:
+            raise ValueError("Session response exceeds 65536 bytes")
+        if output_failed.is_set():
+            raise OSError("Session output is unavailable")
+        try:
+            output.put_nowait(data)
+        except queue.Full as exc:
+            raise OSError("Session output queue is full") from exc
+
+    def best_effort_emit(event: dict[str, Any]) -> None:
+        try:
+            emit(event)
+        except (OSError, ValueError):
+            # Teardown takes priority over a receipt the peer cannot receive.
+            pass
+
+    writer = threading.Thread(target=write_output, daemon=True)
+    writer.start()
 
     def read_input() -> None:
         # Raw reads avoid holding the buffered stdin lock during interpreter exit.
@@ -3426,8 +3469,8 @@ def _cheap_session(argv: list[str]) -> int:
             winio.close_desktop(name)
             raise RuntimeError("Generated session desktop already exists")
         created = True
-        print(json.dumps({"ok": True, "event": "ready", "desktop": desktop, "owner_pid": os.getpid(), "timeout": args.timeout}), flush=True)
         deadline = time.monotonic() + args.timeout
+        emit({"ok": True, "event": "ready", "desktop": desktop, "owner_pid": os.getpid(), "timeout": args.timeout})
         threading.Thread(target=read_input, daemon=True).start()
         requests = 0
         while True:
@@ -3437,6 +3480,8 @@ def _cheap_session(argv: list[str]) -> int:
                 break
             if stopped.is_set():
                 raise RuntimeError("Session input failed or exceeded its bound")
+            if output_failed.is_set():
+                raise RuntimeError("Session output is unavailable")
             try:
                 raw = messages.get(timeout=min(remaining, 0.1))
             except queue.Empty:
@@ -3479,20 +3524,27 @@ def _cheap_session(argv: list[str]) -> int:
                 result = {"ok": True, **winio.owned_process_status(name, arguments["pid"])}
             else:
                 raise ValueError("Session supports launch_on_headless_desktop, list_headless_windows, headless_process_status and close")
-            print(json.dumps({"id": request.get("id"), **result}), flush=True)
+            emit({"id": request.get("id"), **result})
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": f"Managed session: {exc}"}), flush=True)
+        best_effort_emit({"ok": False, "error": f"Managed session: {exc}"})
     finally:
         stopped.set()
         if created:
             try:
                 cleanup = winio.close_desktop(name)
-                print(json.dumps({"ok": cleanup["closed"], "event": "cleanup", "reason": reason, "desktop": name, "children_gone": cleanup["closed"], **cleanup}), flush=True)
+                best_effort_emit({"ok": cleanup["closed"], "event": "cleanup", "reason": reason, "desktop": name, "children_gone": cleanup["closed"], **cleanup})
                 if not cleanup["closed"]:
                     code = 1
             except Exception as exc:
-                print(json.dumps({"ok": False, "error": f"Managed session cleanup: {exc}"}), flush=True)
+                best_effort_emit({"ok": False, "error": f"Managed session cleanup: {exc}"})
                 code = 1
+        try:
+            output.put_nowait(None)
+        except queue.Full:
+            pass
+        # Cooperative readers receive the final receipt. A stalled pipe gets
+        # at most this drain interval, after the job and desktop are gone.
+        writer.join(timeout=0.25)
     return code
 
 

@@ -47,8 +47,14 @@ The client must independently verify absence in that case.
 Only the generated desktop and native-owned process handles are addressable.
 Other tools continue to use the existing targeted tool route. There is no HTTP
 listener. Bounds are 1 to 3600 seconds, 65536 bytes per request, a 64-message
-input queue, 10000 requests and 256 launched root processes per session. Launch
-readiness waits and final job teardown are separately bounded; final cleanup can
+input queue, 10000 requests and 256 launched root processes per session. All
+responses are limited to 65536 bytes and use a 16-message nonblocking output queue
+plus one in-flight write. A dedicated raw-output thread prevents a stopped reader
+from blocking the lifecycle thread or interpreter shutdown. Output queue overflow
+stops the session and starts cleanup. Final output draining is limited to 250 ms
+after cleanup; an unresponsive peer can lose the final receipt and must verify
+process and desktop absence independently.
+Launch readiness waits and final job teardown are separately bounded; final cleanup can
 take up to five seconds after the session stops accepting requests. Do not put
 credentials in commands or protocol records. A session is an ownership and
 lifetime mechanism, not a security sandbox for the launched application.
@@ -58,8 +64,11 @@ lifetime mechanism, not a security sandbox for the launched application.
 `tests/test_headless_session.py` runs genuine children with station, desktop,
 PID, creation time, executable hash and startup/output receipts. It checks EOF,
 timeout, explicit close, natural exit code, foreign-desktop rejection and a
-surviving descendant. `tests/test_native_win32_bridge.py` checks the native bridge
-contract and live create/launch/close route. Build locally with
+surviving descendant. The stalled-reader regression fills stdout with a valid 60061-byte
+request, then checks owner, child, launch parent and desktop absence without
+resuming output reads. It failed against the previous synchronous output path and
+passes against the bounded asynchronous path. `tests/test_native_win32_bridge.py`
+checks the native bridge contract and live create/launch/close route. Build locally with
 `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-native.ps1`.
 
 These checks do not prove browser pixels, accessibility, application behavior or

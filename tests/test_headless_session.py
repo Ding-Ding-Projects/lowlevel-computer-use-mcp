@@ -46,7 +46,7 @@ class HeadlessSessionTests(unittest.TestCase):
             (target / (self._testMethodName + ".json")).write_text(json.dumps({"events": self.events, "child": child}, indent=2), encoding="utf-8")
         self.scratch.cleanup()
 
-    def start(self, timeout=15):
+    def start(self, timeout=15, stop_reading_after=None):
         self.owner = subprocess.Popen(
             [sys.executable, "-m", "lowlevel_computer_use_mcp.server", "cheap", "session", "--timeout", str(timeout)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -54,13 +54,19 @@ class HeadlessSessionTests(unittest.TestCase):
         )
         self.lines = queue.Queue()
         def read():
+            count = 0
             for line in self.owner.stdout:
                 self.lines.put(line)
+                count += 1
+                if count == stop_reading_after:
+                    return
         threading.Thread(target=read, daemon=True).start()
         ready = self.receive()
         self.assertTrue(ready["ok"], ready)
         self.assertEqual(ready["event"], "ready")
         self.desktop = ready["desktop"]["name"]
+        self.native_owner_pid = ready["owner_pid"]
+        self.native_owner_creation = psutil.Process(self.native_owner_pid).create_time()
         self.assertEqual(ready["desktop"]["full"], window_station_name() + "\\" + self.desktop)
 
     def receive(self):
@@ -158,6 +164,34 @@ class HeadlessSessionTests(unittest.TestCase):
         self.send("close")
         self.assert_cleanup("closed")
         self.assertFalse(psutil.pid_exists(descendant["pid"]))
+
+    def test_stalled_stdout_reader_cannot_extend_child_lifetime(self):
+        self.start(3, stop_reading_after=2)
+        began = time.monotonic()
+        self.launch()
+        # This is below the request and response bounds but fills a Windows pipe.
+        request = {"tool": "list_headless_windows", "arguments": {}, "id": "x" * 60000}
+        payload = json.dumps(request) + "\n"
+        self.assertLess(len(payload.encode()), 65536)
+        self.owner.stdin.write(payload)
+        self.owner.stdin.flush()
+        deadline = began + 9  # 3 second session, 5 second cleanup, bounded drain.
+        while self.owner.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        child_alive = psutil.pid_exists(self.child["pid"])
+        self.events.append({"stalled_reader": True, "elapsed": time.monotonic() - began,
+                            "request_bytes": len(payload.encode()),
+                            "owner_exit": self.owner.poll(), "child_alive": child_alive})
+        self.assertIsNotNone(self.owner.poll(), "Stopped stdout reader kept session owner alive")
+        self.assertFalse(child_alive, "Stopped stdout reader kept owned child alive")
+        self.assertFalse(psutil.pid_exists(self.child["parent_pid"]), "Launch parent survived")
+        self.assertFalse(psutil.pid_exists(self.native_owner_pid), "Native job owner survived")
+        with self.assertRaisesRegex(winio.WinIOError, "OpenDesktopW"):
+            winio.list_desktop_windows(self.desktop)
+        self.events.append({"desktop_absent": True, "owned_processes_absent": True,
+                            "native_owner_pid": self.native_owner_pid,
+                            "native_owner_creation_time": self.native_owner_creation,
+                            "native_owner_absent": True})
 
 
 if __name__ == "__main__":

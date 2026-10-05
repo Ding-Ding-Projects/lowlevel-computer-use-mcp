@@ -5,6 +5,8 @@
 - [x] Actual window-station binding for native and Python desktop launches.
 - [x] Bounded JSON-lines desktop ownership with native job cleanup on EOF, timeout,
   explicit close, and invalid input; retained-handle exit status and descendant proof.
+- [x] Nonblocking bounded session output, with a red-then-green real-process
+  regression proving a stopped stdout reader cannot extend owned child lifetime.
 - [ ] Restricted AppContainer application operations and browser runtime evidence
   through the corrected route remain separate downstream verification tasks.
 
